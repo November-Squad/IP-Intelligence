@@ -7,6 +7,8 @@ Usage :
     python ipintel.py ips.txt                    # tableau + ips.enriched.json
     python ipintel.py ips.txt -o out.csv         # .json / .jsonl / .csv selon l'extension
     python ipintel.py ips.txt --detail           # toutes les données brutes, IP par IP
+    python ipintel.py ips.txt --graph net.gexf   # export graphe GEXF (Gephi)
+    python ipintel.py ips.txt --webui            # dashboard web local (Gradio)
     python ipintel.py --sources                  # état des bases locales trouvées
 
 Les bases sont lues dans ./data (ou --data DIR, ou $IPINTEL_DATA) :
@@ -27,9 +29,11 @@ Chaque source est optionnelle : celles qui manquent sont simplement ignorées.
 Les fichiers volumineux (RIPE, iptoasn...) sont lus en flux et seules les lignes qui
 concernent VOS adresses sont retenues : mémoire quasi constante.
 
-Dépendances : Python >= 3.9. Optionnel : `pip install rich maxminddb`
+Dépendances : Python >= 3.9. Optionnel : `pip install rich maxminddb networkx gradio plotly pandas`
   - sans rich       -> affichage ANSI de repli
   - sans maxminddb  -> les fichiers .mmdb sont ignorés (avertissement)
+  - sans networkx   -> l'option --graph n'est pas disponible
+  - sans gradio     -> l'option --webui n'est pas disponible
 """
 from __future__ import annotations
 
@@ -64,7 +68,26 @@ try:
 except ImportError:  # pragma: no cover
     HAVE_RICH = False
 
-VERSION = "1.0"
+# Imports optionnels pour les nouvelles fonctionnalités
+try:
+    from threat_scorer import calculate_threat_score
+    HAVE_SCORER = True
+except ImportError:
+    HAVE_SCORER = False
+
+try:
+    from graph_exporter import export_gexf, get_graph_stats
+    HAVE_GRAPH = True
+except ImportError:
+    HAVE_GRAPH = False
+
+try:
+    from web_dashboard import launch_dashboard
+    HAVE_WEBUI = True
+except ImportError:
+    HAVE_WEBUI = False
+
+VERSION = "1.1"  # Mise à jour de version
 
 # ════════════════════════════════════════════════════════════════════════════
 #  Catalogue des sources
@@ -83,7 +106,6 @@ CATALOG = [
 ]
 CATALOG_BY_KEY = {c[0]: c for c in CATALOG}
 
-
 def find_files(data: Path, key: str) -> list[Path]:
     _, sub, patterns, _ = CATALOG_BY_KEY[key]
     d = data / sub
@@ -98,7 +120,6 @@ def find_files(data: Path, key: str) -> list[Path]:
                 out.add(p)
     return sorted(out)
 
-
 # ════════════════════════════════════════════════════════════════════════════
 #  Interface utilisateur : rich si disponible, sinon ANSI
 # ════════════════════════════════════════════════════════════════════════════
@@ -107,12 +128,10 @@ ICONS = {"ok": ("32", "✔"), "skip": ("2", "○"), "warn": ("33", "⚠"),
 RICH_ICONS = {"ok": "[green]✔[/]", "skip": "[dim]○[/]", "warn": "[yellow]⚠[/]",
               "err": "[red]✘[/]", "info": "[cyan]•[/]"}
 
-
 def flag_emoji(cc) -> str:
     if isinstance(cc, str) and len(cc) == 2 and cc.isalpha():
         return "".join(chr(0x1F1E6 + ord(c) - 65) for c in cc.upper())
     return "  "
-
 
 def flag_style(flag: str) -> str:
     f = flag.lower()
@@ -124,6 +143,18 @@ def flag_style(flag: str) -> str:
         return "dim"
     return "cyan"
 
+def threat_color(level: str) -> str:
+    """Retourne la couleur Rich pour un niveau de menace."""
+    level = level.upper()
+    if level == "CRITIQUE":
+        return "bold red"
+    elif level == "ÉLEVÉ":
+        return "red"
+    elif level == "MODÉRÉ":
+        return "yellow"
+    elif level == "FAIBLE":
+        return "green"
+    return "dim"
 
 class _RichTask:
     def __init__(self, prog, label, total):
@@ -138,7 +169,6 @@ class _RichTask:
 
     def __exit__(self, *a):
         self.p.remove_task(self.id)
-
 
 class RichUI:
     def __init__(self, quiet=False):
@@ -179,18 +209,22 @@ class RichUI:
     # --- rendu des résultats ---------------------------------------------------
     def table(self, rows, stats):
         t = Table(box=box.SIMPLE_HEAVY, header_style="bold cyan", pad_edge=False)
-        for col in ("IP", "Pays", "Ville", "ASN", "Organisation", "Réseau", "Indicateurs"):
+        for col in ("IP", "Pays", "Ville", "ASN", "Organisation", "Menace", "Indicateurs"):
             t.add_column(col, overflow="fold" if col == "Indicateurs" else "ellipsis",
                          no_wrap=col != "Indicateurs", max_width=34 if col == "Organisation" else None)
         for s in rows:
             flags = " ".join(f"[{flag_style(f)}]{rich_escape(f)}[/]" for f in s["flags"]) or "[dim]-[/]"
+            threat = s.get("threat_assessment", {})
+            level = threat.get("niveau", "INCONNU")
+            score = threat.get("score", 0)
+            threat_cell = f"[{threat_color(level)}]{level} ({score})[/]" if level != "INCONNU" else "[dim]-[/]"
             t.add_row(
                 f"[bold]{s['ip']}[/]",
                 f"{flag_emoji(s['country'])} {s['country'] or '?'}",
                 rich_escape(s["city"] or "-"),
                 f"AS{s['asn']}" if s["asn"] else "-",
                 rich_escape(s["org"] or "-"),
-                s["prefix"] or "-",
+                threat_cell,
                 flags)
         self.out.print(t)
         self.out.print(Panel(rich_escape(stats), title="Bilan", border_style="green", box=box.ROUNDED, expand=False))
@@ -198,7 +232,6 @@ class RichUI:
     def detail(self, ip, obj):
         self.out.print(Rule(f"[bold cyan]{ip}", style="cyan"))
         self.out.print_json(data=obj, default=str)
-
 
 class _PlainTask:
     def __init__(self, ui, label, total):
@@ -224,7 +257,6 @@ class _PlainTask:
         if self.ui.tty and not self.ui.quiet:
             sys.stderr.write("\r\033[K")
             sys.stderr.flush()
-
 
 class PlainUI:
     def __init__(self, quiet=False, color=True):
@@ -257,12 +289,16 @@ class PlainUI:
         return _PlainTask(self, label, total)
 
     def table(self, rows, stats):
-        head = ("IP", "Pays", "Ville", "ASN", "Organisation", "Réseau", "Indicateurs")
+        head = ("IP", "Pays", "Ville", "ASN", "Organisation", "Menace", "Indicateurs")
         data = []
         for s in rows:
+            threat = s.get("threat_assessment", {})
+            level = threat.get("niveau", "INCONNU")
+            score = threat.get("score", 0)
+            threat_str = f"{level} ({score})" if level != "INCONNU" else "-"
             data.append((s["ip"], f"{flag_emoji(s['country'])} {s['country'] or '?'}", (s["city"] or "-")[:20],
                          f"AS{s['asn']}" if s["asn"] else "-", (s["org"] or "-")[:32],
-                         s["prefix"] or "-", s["flags"]))
+                         threat_str, s["flags"]))
         w = [max(len(h), *(len(str(r[i])) for r in data)) if data else len(h) for i, h in enumerate(head[:6])]
         print(self.c("1;36", "  ".join(h.ljust(w[i]) for i, h in enumerate(head[:6])) + "  " + head[6]))
         print(self.c("2", "─" * (sum(w) + 2 * 6 + 12)))
@@ -280,7 +316,6 @@ class PlainUI:
     def detail(self, ip, obj):
         print(self.c("1;36", f"\n──── {ip} " + "─" * 40))
         print(json.dumps(obj, indent=2, ensure_ascii=False, default=str))
-
 
 # ════════════════════════════════════════════════════════════════════════════
 #  Briques de base
@@ -302,7 +337,6 @@ def parse_ip(tok: str):
         a = a.ipv4_mapped
     return str(a)
 
-
 def read_ips(path: Path):
     ips, seen, bad, dups = [], set(), [], 0
     with open(path, encoding="utf-8-sig", errors="replace") as fh:
@@ -320,16 +354,13 @@ def read_ips(path: Path):
                 ips.append(ip)
     return ips, bad, dups
 
-
 def mk_ip(ver: int, i: int):
     return ipaddress.IPv4Address(i) if ver == 4 else ipaddress.IPv6Address(i)
-
 
 def cidrs(lo: int, hi: int, ver: int) -> str:
     nets = ipaddress.summarize_address_range(mk_ip(ver, lo), mk_ip(ver, hi))
     out = [str(n) for n in nets]
     return ",".join(out[:3]) + ("…" if len(out) > 3 else "")
-
 
 class Targets:
     """Vos IP, indexées par entier : « quelles IP tombent dans [lo, hi] ? » en O(log n)."""
@@ -356,7 +387,6 @@ class Targets:
     def has(self, ver):
         return bool(self.arr[ver])
 
-
 def stream_lines(path: Path, task, encoding="utf-8"):
     """Lit un fichier (éventuellement .gz) ligne à ligne ; la progression suit les octets lus."""
     size = max(path.stat().st_size, 1)
@@ -373,28 +403,23 @@ def stream_lines(path: Path, task, encoding="utf-8"):
         text.close()
         raw.close()
 
-
 def read_json(path: Path):
     op = gzip.open if path.suffix == ".gz" else open
     with op(path, "rt", encoding="utf-8", errors="replace") as fh:
         return json.load(fh)
 
-
 def label_of(path: Path) -> str:
     return Path(path.stem).stem if path.suffix == ".gz" else path.stem
-
 
 def first(d: dict, k: str):
     v = d.get(k)
     return v[0] if v else None
-
 
 def parse_net(tok: str):
     try:
         return ipaddress.ip_network(tok, strict=False)
     except ValueError:
         return None
-
 
 def parse_asn(x):
     if isinstance(x, int):
@@ -403,7 +428,6 @@ def parse_asn(x):
         m = re.fullmatch(r"(?i)(?:AS)?(\d{1,10})", x.strip())
         return int(m.group(1)) if m else None
     return None
-
 
 class Ctx:
     def __init__(self, targets: Targets, data: Path, ui):
@@ -442,7 +466,6 @@ class Ctx:
     def wanted_asns(self) -> set[int]:
         return {a for r in self.res.values() for a in self.asns_of(r)}
 
-
 def run_stage(ctx: Ctx, key: str, fn, section: str, per_file=True):
     title, hint = CATALOG_BY_KEY[key][3].split(" : ")[0], f"data/{CATALOG_BY_KEY[key][1]}/"
     files = find_files(ctx.data, key)
@@ -464,7 +487,6 @@ def run_stage(ctx: Ctx, key: str, fn, section: str, per_file=True):
     n = sum(1 for r in ctx.res.values() if section in r)
     ctx.ui.log("ok", f"{title:<15} {len(files)} fichier(s) · {n}/{len(ctx.t.ips)} IP enrichies · {time.time() - t0:.1f}s")
 
-
 # ════════════════════════════════════════════════════════════════════════════
 #  Étape 0 : plages spéciales (RFC) - calcul pur, sans fichier
 # ════════════════════════════════════════════════════════════════════════════
@@ -482,7 +504,6 @@ SPECIAL = [
     ("2002::/16", "6to4"), ("fc00::/7", "ULA (privé IPv6)"), ("fe80::/10", "Link-local IPv6"),
     ("ff00::/8", "Multicast IPv6"),
 ]
-
 
 def stage_special(ctx: Ctx):
     nets = [(ipaddress.ip_network(c), lab) for c, lab in SPECIAL]
@@ -504,7 +525,6 @@ def stage_special(ctx: Ctx):
             tk.update(i + 1)
     ctx.ui.log("ok", f"{'Spéciales':<15} {len(ctx.t.ips)} IP analysées (RFC 1918, CGNAT, TEST-NET, ULA...)")
 
-
 # ════════════════════════════════════════════════════════════════════════════
 #  Étape 1 : fichiers MMDB (MaxMind, DB-IP, IPinfo, sapics...)
 # ════════════════════════════════════════════════════════════════════════════
@@ -524,7 +544,6 @@ def _slim(o):
         return [_slim(x) for x in o]
     return o
 
-
 def stage_mmdb(ctx: Ctx, f: Path):
     if maxminddb is None:
         raise RuntimeError("module 'maxminddb' absent -> pip install maxminddb")
@@ -540,7 +559,6 @@ def stage_mmdb(ctx: Ctx, f: Path):
                 ctx.res[s].setdefault("geo", {})[f.stem] = {
                     "_db": md.database_type, "_built": built, **_slim(rec)}
             tk.update(i + 1)
-
 
 # ════════════════════════════════════════════════════════════════════════════
 #  Étape 2 : iptoasn  (start \t end \t asn \t cc \t description)
@@ -561,7 +579,6 @@ def stage_iptoasn(ctx: Ctx, f: Path):
         for s in ctx.t.hits(ver, lo, hi):
             ctx.put_best(s, "iptoasn", hi - lo, {
                 "asn": asn, "country": p[3], "description": p[4], "range": cidrs(lo, hi, ver)})
-
 
 # ════════════════════════════════════════════════════════════════════════════
 #  Étape 3 : RIR delegated-*-extended-latest
@@ -588,14 +605,12 @@ def stage_rir(ctx: Ctx, f: Path):
                 "registry": p[0], "country": p[1], "status": p[6], "date": p[5],
                 "range": cidrs(lo, hi, ver), "opaque_id": p[7] if len(p) > 7 else None})
 
-
 # ════════════════════════════════════════════════════════════════════════════
 #  Étape 4 : RPSL (RIPE / APNIC / AFRINIC) - la mine d'or : netname, org, abuse, routes
 # ════════════════════════════════════════════════════════════════════════════
 def rpsl_kind(name: str):
     m = re.search(r"\.db\.(inetnum|inet6num|route6|route|aut-num|organisation|role)(?:\.|$)", name)
     return m.group(1) if m else None
-
 
 def rpsl_blocks(ctx: Ctx, f: Path):
     block = []
@@ -609,7 +624,6 @@ def rpsl_blocks(ctx: Ctx, f: Path):
     if block:
         yield block
 
-
 def rpsl_attrs(block) -> dict:
     d, last = {}, None
     for ln in block:
@@ -622,7 +636,6 @@ def rpsl_attrs(block) -> dict:
         d.setdefault(last, []).append(v.strip())
     return d
 
-
 def _rpsl_range(key: str, val: str):
     if key == "inetnum":
         a, _, b = val.partition("-")
@@ -631,7 +644,6 @@ def _rpsl_range(key: str, val: str):
         net = ipaddress.ip_network(val, strict=False)
         lo, hi = net.network_address, net.broadcast_address
     return lo.version, int(lo), int(hi)
-
 
 def stage_rpsl(ctx: Ctx, files: list[Path]):
     def src_of(f):
@@ -741,7 +753,6 @@ def stage_rpsl(ctx: Ctx, files: list[Path]):
                 oi["abuse_mailbox"] = nic["abuse_mailbox"]
             rp["org_info"] = oi
 
-
 # ════════════════════════════════════════════════════════════════════════════
 #  Étape 5 : listes de blocage (une IP ou un CIDR par ligne ; # et ; = commentaires)
 # ════════════════════════════════════════════════════════════════════════════
@@ -763,12 +774,10 @@ def stage_blocklists(ctx: Ctx, f: Path):
             if not any(x["list"] == name and x["entry"] == str(net) for x in lst):
                 lst.append({"list": name, "entry": str(net), "detail": parts[1] if len(parts) > 1 else ""})
 
-
 # ════════════════════════════════════════════════════════════════════════════
 #  Étape 6 : plages taguées (cloud, CDN, Tor, VPN...) - JSON arbitraire ou texte
 # ════════════════════════════════════════════════════════════════════════════
 CTX_KEYS = ("service", "region", "scope", "name", "platform")
-
 
 def _walk(o, ctx, key, emit):
     """Parcourt un JSON quelconque, repère les chaînes qui sont des réseaux, garde le contexte
@@ -791,11 +800,9 @@ def _walk(o, ctx, key, emit):
         if net:
             emit(net, ctx)
 
-
 def _range_label(c: dict) -> str:
     parts = [c.get("service") or c.get("name") or c.get("list"), c.get("region") or c.get("scope")]
     return "/".join(p for p in parts if p) or "-"
-
 
 def stage_ranges(ctx: Ctx, f: Path):
     stem = label_of(f)
@@ -834,7 +841,6 @@ def stage_ranges(ctx: Ctx, f: Path):
         if net:
             emit(net, {}, parts[1] if len(parts) > 1 else "-")
 
-
 # ════════════════════════════════════════════════════════════════════════════
 #  Étape 7 : PeeringDB (dump de /api/net) - enrichit les ASN trouvés
 # ════════════════════════════════════════════════════════════════════════════
@@ -854,13 +860,11 @@ def stage_peeringdb(ctx: Ctx, f: Path):
         tk.update(1)
     link_asn_details(ctx)
 
-
 def link_asn_details(ctx: Ctx):
     for r in ctx.res.values():
         det = {f"AS{a}": ctx.asn_db[a] for a in ctx.asns_of(r) if a in ctx.asn_db}
         if det:
             r["asn_details"] = det
-
 
 # ════════════════════════════════════════════════════════════════════════════
 #  Synthèse
@@ -876,9 +880,7 @@ def pick(d, *paths):
             return cur
     return None
 
-
 FLAG_KEYWORDS = [("tor", "tor"), ("vpn", "vpn"), ("proxy", "proxy"), ("anonym", "proxy")]
-
 
 def summarize(ip: str, r: dict, ctx: Ctx) -> dict:
     geos = list((r.get("geo") or {}).values())
@@ -921,7 +923,8 @@ def summarize(ip: str, r: dict, ctx: Ctx) -> dict:
     if r.get("blocklists"):
         n = len(r["blocklists"])
         flags.append(f"blocklist×{n}")
-    return {
+    
+    summary = {
         "ip": ip, "country": country, "city": g("city.name", "city"), "region": region,
         "postal": g("postal.code", "postal_code", "zip"),
         "lat": g("location.latitude", "latitude", "lat"), "lon": g("location.longitude", "longitude", "lon", "lng"),
@@ -932,14 +935,18 @@ def summarize(ip: str, r: dict, ctx: Ctx) -> dict:
         "blocklists": [b["list"] for b in r.get("blocklists", [])],
         "flags": flags, "reverse_pointer": sp.get("reverse_pointer"),
     }
-
+    
+    # Ajout du scoring de menace si disponible
+    if HAVE_SCORER:
+        summary["threat_assessment"] = calculate_threat_score(summary)
+    
+    return summary
 
 # ════════════════════════════════════════════════════════════════════════════
 #  Sorties
 # ════════════════════════════════════════════════════════════════════════════
 CSV_COLS = ["ip", "country", "region", "city", "postal", "lat", "lon", "timezone", "asn", "org", "netname",
-            "prefix", "registry", "abuse", "peeringdb_type", "blocklists", "flags"]
-
+            "prefix", "registry", "abuse", "peeringdb_type", "blocklists", "flags", "threat_score", "threat_level"]
 
 def write_output(path: Path, fmt: str, results: dict, summaries: dict):
     docs = [{"ip": ip, "summary": summaries[ip], **results[ip]} for ip in results]
@@ -949,8 +956,17 @@ def write_output(path: Path, fmt: str, results: dict, summaries: dict):
             w.writerow(CSV_COLS)
             for ip in results:
                 s = summaries[ip]
-                w.writerow([";".join(map(str, s[c])) if isinstance(s[c], list) else ("" if s[c] is None else s[c])
-                            for c in CSV_COLS])
+                threat = s.get("threat_assessment", {})
+                row = []
+                for c in CSV_COLS:
+                    if c == "threat_score":
+                        row.append(threat.get("score", ""))
+                    elif c == "threat_level":
+                        row.append(threat.get("niveau", ""))
+                    else:
+                        val = s.get(c)
+                        row.append(";".join(map(str, val)) if isinstance(val, list) else ("" if val is None else val))
+                w.writerow(row)
     elif fmt == "jsonl":
         with open(path, "w", encoding="utf-8") as fh:
             for d in docs:
@@ -959,7 +975,6 @@ def write_output(path: Path, fmt: str, results: dict, summaries: dict):
         with open(path, "w", encoding="utf-8") as fh:
             json.dump({"generated": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "tool": f"ipintel {VERSION}",
                        "count": len(docs), "results": docs}, fh, indent=2, ensure_ascii=False, default=str)
-
 
 def show_sources(ui, data: Path):
     rows = []
@@ -988,7 +1003,6 @@ def show_sources(ui, data: Path):
     if maxminddb is None:
         ui.log("warn", "module 'maxminddb' absent : les .mmdb seront ignorés (pip install maxminddb)")
 
-
 # ════════════════════════════════════════════════════════════════════════════
 #  main
 # ════════════════════════════════════════════════════════════════════════════
@@ -999,6 +1013,8 @@ def main(argv=None):
     ap.add_argument("-o", "--output", help="fichier de sortie (.json, .jsonl, .csv) ; défaut: <input>.enriched.json")
     ap.add_argument("--detail", action="store_true", help="affiche toutes les données brutes de chaque IP")
     ap.add_argument("--sources", action="store_true", help="liste les bases locales détectées et quitte")
+    ap.add_argument("--graph", metavar="FILE.gexf", help="Exporter le graphe au format GEXF (nécessite networkx)")
+    ap.add_argument("--webui", action="store_true", help="Lancer le dashboard web Gradio (nécessite gradio, plotly, pandas)")
     ap.add_argument("--plain", action="store_true", help="n'utilise pas rich (affichage ANSI simple)")
     ap.add_argument("--no-color", action="store_true", help="désactive les couleurs")
     ap.add_argument("-q", "--quiet", action="store_true", help="aucun affichage (écrit seulement le fichier)")
@@ -1049,6 +1065,18 @@ def main(argv=None):
     fmt = {".csv": "csv", ".jsonl": "jsonl"}.get(out.suffix.lower(), "json")
     write_output(out, fmt, ctx.res, summaries)
 
+    # Export GEXF
+    if a.graph:
+        if not HAVE_GRAPH:
+            ui.log("err", "networkx non installé pour l'export GEXF (pip install networkx)")
+        else:
+            try:
+                gexf_path = export_gexf(summaries, a.graph)
+                stats = get_graph_stats(summaries)
+                ui.log("ok", f"Graphe GEXF exporté : {gexf_path} ({stats['nodes']} nœuds, {stats['edges']} arêtes)")
+            except Exception as e:
+                ui.log("err", f"Erreur export GEXF : {type(e).__name__}: {e}")
+
     if not a.quiet:
         sums = list(summaries.values())
         enriched = sum(1 for s in sums if s["country"] or s["asn"])
@@ -1064,8 +1092,19 @@ def main(argv=None):
         if a.detail:
             for ip in ips:
                 ui.detail(ip, {"summary": summaries[ip], **ctx.res[ip]})
+    
+    # Dashboard Web
+    if a.webui:
+        if not HAVE_WEBUI:
+            ui.log("err", "gradio non installé pour le dashboard (pip install gradio plotly pandas)")
+        else:
+            ui.log("info", "Lancement du dashboard web sur http://127.0.0.1:7860")
+            try:
+                launch_dashboard(out)
+            except Exception as e:
+                ui.log("err", f"Erreur dashboard : {type(e).__name__}: {e}")
+    
     return 0
-
 
 if __name__ == "__main__":
     try:
