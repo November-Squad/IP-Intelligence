@@ -18,7 +18,8 @@ def calculate_threat_score(summary: dict) -> dict:
     if any(kw in org for kw in risk_keywords): score += 10
     
     # 4. Incohérence géographique (RIR vs Géoloc)
-    rir_country = summary.get("registry", "").upper()
+    #rir_country = summary.get("registry", "").upper()
+    rir_country = (summary.get("registry") or "").upper()
     geo_country = (summary.get("country") or "").upper()
     if rir_country and geo_country and rir_country != geo_country and len(geo_country) == 2:
         score += 10  # Ex: IP enregistrée au RIPE (Europe) mais géolocalisée en RU ou CN
